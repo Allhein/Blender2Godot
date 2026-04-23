@@ -64,63 +64,110 @@ def get_last_analysis():
 
 
 # ────────────────────────────────────────────────────────────────
-# Post-export cleanup (GPU crash mitigation)
+# Post-export cleanup (GPU crash mitigation) + B2G_REVIEW
 # ────────────────────────────────────────────────────────────────
 
-def _cleanup_export_collection():
-    """Remove B2G_EXPORT collection objects and free GPU resources.
+def _free_gpu_buffers_on_collection(col):
+    """Free GPU texture buffers for all mesh objects in a collection."""
+    freed = 0
+    for obj in list(col.objects):
+        if obj.type != 'MESH':
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes or not mat.node_tree:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == 'TEX_IMAGE' and node.image:
+                    try:
+                        node.image.buffers_free()
+                        freed += 1
+                    except Exception:
+                        pass
+    return freed
 
-    After a successful GLB export, the duplicate objects and their baked
-    textures are no longer needed (GLB is self-contained).  Keeping them
-    loaded can exhaust GPU VRAM and cause NVIDIA driver crashes
-    (EXCEPTION_ACCESS_VIOLATION in nvoglv64.dll) during viewport redraw.
 
-    Disk-cached bake images in bpy.data.images are kept but their GPU
-    buffers are released.
+def _cleanup_export_collection(keep_review=False):
+    """Clean up B2G_EXPORT after GLB export.
+
+    If *keep_review* is True the objects are moved into a **B2G_REVIEW**
+    collection instead of being deleted, so the user can inspect exactly
+    what was exported without re-importing the .glb.  GPU image buffers
+    are freed in both cases to prevent NVIDIA driver crashes.
+
+    If *keep_review* is False (default) the objects are deleted entirely.
     """
     col = bpy.data.collections.get("B2G_EXPORT")
     if not col:
         return
 
-    freed_images = 0
-    removed_objects = 0
-
-    # First pass: free GPU buffers on all bake images
-    for obj in list(col.objects):
-        if obj.type == 'MESH':
-            for slot in obj.material_slots:
-                mat = slot.material
-                if not mat or not mat.use_nodes or not mat.node_tree:
-                    continue
-                for node in mat.node_tree.nodes:
-                    if node.type == 'TEX_IMAGE' and node.image:
-                        try:
-                            node.image.buffers_free()
-                            freed_images += 1
-                        except Exception:
-                            pass
-
-    # Second pass: remove objects
     ensure_object_mode()
     deselect_all()
-    for obj in list(col.objects):
+
+    freed_images = _free_gpu_buffers_on_collection(col)
+
+    if keep_review:
+        # ── Move objects to B2G_REVIEW ──
+        # Remove previous review if exists
+        old_review = bpy.data.collections.get("B2G_REVIEW")
+        if old_review:
+            for obj in list(old_review.objects):
+                try:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                except Exception:
+                    pass
+            try:
+                bpy.data.collections.remove(old_review)
+            except Exception:
+                pass
+
+        review_col = bpy.data.collections.new("B2G_REVIEW")
+        bpy.context.scene.collection.children.link(review_col)
+
+        # Move objects from EXPORT → REVIEW
+        moved = 0
+        for obj in list(col.objects):
+            try:
+                review_col.objects.link(obj)
+                col.objects.unlink(obj)
+                moved += 1
+            except Exception:
+                pass
+
+        # Hide the review collection from render (viewport only)
         try:
-            bpy.data.objects.remove(obj, do_unlink=True)
-            removed_objects += 1
+            review_col.hide_render = True
         except Exception:
             pass
 
-    # Remove the collection itself
-    try:
-        bpy.data.collections.remove(col)
-    except Exception:
-        pass
+        # Remove empty export collection
+        try:
+            bpy.data.collections.remove(col)
+        except Exception:
+            pass
 
-    if removed_objects or freed_images:
         log(
-            f"  Cleanup: removed {removed_objects} objects, "
+            f"  B2G_REVIEW: {moved} objects kept for inspection, "
             f"freed {freed_images} GPU image buffers"
         )
+    else:
+        # ── Delete everything ──
+        removed_objects = 0
+        for obj in list(col.objects):
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+                removed_objects += 1
+            except Exception:
+                pass
+        try:
+            bpy.data.collections.remove(col)
+        except Exception:
+            pass
+        if removed_objects or freed_images:
+            log(
+                f"  Cleanup: removed {removed_objects} objects, "
+                f"freed {freed_images} GPU image buffers"
+            )
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -293,6 +340,14 @@ class B2G_OT_export(bpy.types.Operator):
     )
 
     # ── Mesh ──
+    opt_keep_review_copy: bpy.props.BoolProperty(
+        name="Keep Review Copy",
+        description=(
+            "After export, keep the processed objects in a B2G_REVIEW collection "
+            "for quick visual inspection without importing the .glb"
+        ),
+        default=True,
+    )
     opt_apply_non_armature_mods: bpy.props.BoolProperty(
         name="Apply Non-Armature Modifiers", default=True,
         description="Apply Shrinkwrap, Lattice, SurfaceDeform, etc. before export (fixes SmutBase deformations)",
@@ -875,7 +930,7 @@ class B2G_OT_export(bpy.types.Operator):
 
             # Clean up B2G_EXPORT to free GPU VRAM before viewport redraw
             log("=== POST-EXPORT: Cleanup ===")
-            _cleanup_export_collection()
+            _cleanup_export_collection(keep_review=self.opt_keep_review_copy)
 
             return {'FINISHED'}
         except Exception as e:
@@ -884,7 +939,7 @@ class B2G_OT_export(bpy.types.Operator):
             return {'CANCELLED'}
         finally:
             # Safety net: clean up even on error to prevent GPU crashes
-            _cleanup_export_collection()
+            _cleanup_export_collection(keep_review=getattr(self, 'opt_keep_review_copy', False))
             restore_constraint_mute_state(constraint_state)
             restore_dynamic_simulation(muted_state)
             restore_scene_drivers(driver_state)
@@ -937,6 +992,7 @@ class B2G_OT_export(bpy.types.Operator):
             quick.prop(self, "opt_bake_materials")
             quick.prop(self, "opt_preserve_blend_shapes")
             quick.prop(self, "opt_apply_non_armature_mods")
+            quick.prop(self, "opt_keep_review_copy")
             quick.prop(self, "opt_use_rest_pose_armature")
             quick.prop(self, "opt_export_animations")
             quick.prop(self, "opt_export_morph")
@@ -1014,6 +1070,11 @@ class B2G_OT_export(bpy.types.Operator):
         if self.opt_export_morph:
             box5.prop(self, "opt_export_morph_normal")
             box5.prop(self, "opt_export_morph_tangent")
+
+        layout.separator()
+        box6 = layout.box()
+        box6.label(text="Review", icon='VIEWZOOM')
+        box6.prop(self, "opt_keep_review_copy")
 
 
 # ════════════════════════════════════════════════════════════════════
